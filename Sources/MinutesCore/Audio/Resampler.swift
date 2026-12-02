@@ -30,25 +30,55 @@ public final class Resampler {
         guard let converter else { throw AudioCaptureError.conversionFailed("converter nil") }
         let ratio = outputFormat.sampleRate / input.format.sampleRate
         let capacity = AVAudioFrameCount((Double(input.frameLength) * ratio).rounded(.up)) + 64
-        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
-            throw AudioCaptureError.conversionFailed("出力バッファを確保できません")
-        }
         // 入力ブロックは Sendable 扱いなので、状態はクラスに入れて捕捉する
         let state = InputState()
-        var conversionError: NSError?
-        let status = converter.convert(to: output, error: &conversionError) { _, outStatus in
-            if state.consumed {
-                outStatus.pointee = .noDataNow
-                return nil
+        var pieces: [AVAudioPCMBuffer] = []
+        // 1 回の convert で入力を変換しきらないことがある（4800・7166 フレームなど、大きさによる。macOS 26.6 で確認）。
+        // 残りは次の入力を渡した時点で捨てられるので、出力がなくなるまで同じ呼び出しの中で取り出す。
+        for _ in 0..<64 {
+            guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
+                throw AudioCaptureError.conversionFailed("出力バッファを確保できません")
             }
-            state.consumed = true
-            outStatus.pointee = .haveData
-            return input
+            var conversionError: NSError?
+            let status = converter.convert(to: output, error: &conversionError) { _, outStatus in
+                if state.consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                state.consumed = true
+                outStatus.pointee = .haveData
+                return input
+            }
+            if status == .error {
+                throw AudioCaptureError.conversionFailed(conversionError?.localizedDescription ?? "unknown")
+            }
+            guard output.frameLength > 0 else { break }
+            pieces.append(output)
         }
-        if status == .error {
-            throw AudioCaptureError.conversionFailed(conversionError?.localizedDescription ?? "unknown")
+        return try Self.concatenate(pieces, format: outputFormat)
+    }
+
+    private static func concatenate(_ pieces: [AVAudioPCMBuffer], format: AVAudioFormat) throws -> AVAudioPCMBuffer {
+        if pieces.count == 1 { return pieces[0] }
+        let total = pieces.reduce(0) { $0 + $1.frameLength }
+        guard let joined = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(total, 1)) else {
+            throw AudioCaptureError.conversionFailed("出力バッファを確保できません")
         }
-        return output
+        // PCM の形式（float / int、interleaved / planar）によらず、各バッファのバイトを順につなぐ。
+        let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        let destination = UnsafeMutableAudioBufferListPointer(joined.mutableAudioBufferList)
+        var offset = 0
+        for piece in pieces {
+            let source = UnsafeMutableAudioBufferListPointer(piece.mutableAudioBufferList)
+            let bytes = Int(piece.frameLength) * bytesPerFrame
+            for index in 0..<min(source.count, destination.count) {
+                guard let from = source[index].mData, let to = destination[index].mData else { continue }
+                (to + offset).copyMemory(from: from, byteCount: bytes)
+            }
+            offset += bytes
+        }
+        joined.frameLength = total
+        return joined
     }
 
     /// 内部に残ったサンプルを吐き出す（終了時）。

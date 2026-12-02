@@ -19,22 +19,145 @@ struct AudioClockTests {
         #expect(decoded.tappedProcesses == [process])
     }
 
-    @Test("24 kHz を 48 kHz と誤認しても、連続 sampleTime と独立に異常を検知")
+    @Test("24 kHz を 48 kHz と誤認しても、連続 sampleTime と独立に異常を検知し、実測のレートに合わせ直して続ける")
     func wrongRate() {
         let failures = Mutex<[CaptureFailure]>([])
+        let events = Mutex<[String]>([])
         let t0 = HostClock.now()
         let pipeline = TrackPipeline(name: "system", timelineStartHostTime: t0, archiveURL: nil, sttURL: nil,
-                                     onFailure: { f in failures.withLock { $0.append(f) } })
+                                     onFailure: { f in failures.withLock { $0.append(f) } },
+                                     onEvent: { e in events.withLock { $0.append(e) } })
         for i in 0..<200 {
             pipeline.enqueue(PCMChunk(channels: [Array(repeating: 0.1, count: 480)], sampleRate: 48_000,
                                       hostTime: t0 + HostClock.hostTime(fromSeconds: Double(i) * 0.02), sampleTime: Double(i * 480)))
         }
         let stats = pipeline.finish()
-        #expect(stats.failure?.operation == "音声クロックの検証")
+        #expect(stats.failure == nil)
+        #expect(failures.withLock { $0.isEmpty })
         #expect(abs((stats.observedSampleRate ?? 0) - 24_000) < 1)
-        #expect(stats.writtenSeconds < 1.1)
-        #expect(stats.gapCount == 0)
-        #expect(failures.withLock { $0.count } == 1)
+        #expect(stats.sourceSampleRate == 24_000)
+        #expect(stats.reportedSampleRate == 48_000)
+        #expect(stats.rateCorrections == 1)
+        // 4 秒の入力が 4 秒の音声になり、ホスト時計とずれない。
+        #expect(abs(stats.writtenSeconds - 4) < 0.05)
+        #expect(abs(stats.driftSeconds ?? 999) < 0.05)
+        #expect(events.withLock { $0.count } == 1)
+    }
+
+    @Test("合わせ直す先は実測に近い標準のレート。ありえない実測では合わせ直さない")
+    func correctedRate() {
+        typealias Mismatch = AudioClockMonitor.Mismatch
+        #expect(Mismatch(labeledRate: 48_000, measuredRate: 44_099.67).correctedRate == 44_100)
+        #expect(Mismatch(labeledRate: 44_100, measuredRate: 47_960).correctedRate == 48_000)
+        #expect(Mismatch(labeledRate: 48_000, measuredRate: 16_050).correctedRate == 16_000)
+        #expect(Mismatch(labeledRate: 48_000, measuredRate: 30_000.4).correctedRate == 30_000)
+        #expect(Mismatch(labeledRate: 48_000, measuredRate: 5_000).correctedRate == nil)
+        #expect(Mismatch(labeledRate: 48_000, measuredRate: .nan).correctedRate == nil)
+    }
+
+    @Test("44.1 kHz で届く音声を 48 kHz と名乗られても録音を止めず、ファイルの長さ・音程・ライブの時計が合う（M2 の内蔵スピーカー）",
+          arguments: ["system", "mic"])
+    func builtInSpeakerMislabeled(track: String) async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wav = root.appendingPathComponent("\(track)_16k.wav")
+        let aac = root.appendingPathComponent("\(track).m4a")
+        let t0 = HostClock.now()
+        let pipeline = TrackPipeline(name: track, timelineStartHostTime: t0, archiveURL: aac, sttURL: wav, liveBufferLimit: 10_000)
+        let consumer = liveEnd(of: pipeline)
+        var feed = SyntheticClock(t0: t0, hostOffset: 0.1)
+        feed.send(to: pipeline, seconds: 10, actualRate: 44_100, labeledRate: 48_000)
+        let stats = pipeline.finish()
+        #expect(stats.failure == nil)
+        #expect(stats.rateCorrections == 1)
+        #expect(stats.sourceSampleRate == 44_100)
+        #expect(stats.reportedSampleRate == 48_000)
+        #expect(stats.archiveSampleRate == 48_000)
+        #expect(abs(stats.driftSeconds ?? 999) < 0.05)
+        let duration = try AudioFileTools.duration(of: wav)
+        #expect(abs(duration - 10.1) < 0.05)
+        #expect(abs(try AudioFileTools.duration(of: aac) - 10.1) < 0.05)
+        #expect(abs(await consumer.value - 10.1) < 0.05)
+        try RecordingAudioValidation.validate(stats: stats, fileDuration: duration, recordingDuration: 10.1)
+        // 合わせ直した後（3 秒目以降）の音程が 440 Hz に戻っている。
+        let samples = try AudioFileTools.loadMono16k(wav)
+        let tail = Array(samples[48_000..<160_000])
+        let crossings = zip(tail, tail.dropFirst()).filter { $0.0 <= 0 && $0.1 > 0 }.count
+        #expect(abs(crossings - 3080) < 15)
+    }
+
+    @Test("録音中にクロックの機器のレートが変わっても（48 → 44.1 → 48 kHz、名乗るレートは 48 kHz のまま）止めずに時間軸を保つ")
+    func clockRateChangesMidRecording() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wav = root.appendingPathComponent("system_16k.wav")
+        let t0 = HostClock.now()
+        let pipeline = TrackPipeline(name: "system", timelineStartHostTime: t0, archiveURL: nil, sttURL: wav, liveBufferLimit: 10_000)
+        let consumer = liveEnd(of: pipeline)
+        var feed = SyntheticClock(t0: t0, hostOffset: 0)
+        feed.send(to: pipeline, seconds: 5, actualRate: 48_000, labeledRate: 48_000)
+        feed.send(to: pipeline, seconds: 8, actualRate: 44_100, labeledRate: 48_000)
+        feed.send(to: pipeline, seconds: 7, actualRate: 48_000, labeledRate: 48_000)
+        let stats = pipeline.finish()
+        #expect(stats.failure == nil)
+        #expect(stats.rateCorrections == 2)
+        #expect(stats.sourceSampleRate == 48_000)
+        #expect(stats.reportedSampleRate == nil)
+        #expect(abs(stats.driftSeconds ?? 999) < 0.05)
+        let duration = try AudioFileTools.duration(of: wav)
+        #expect(abs(duration - 20) < 0.05)
+        #expect(abs(await consumer.value - 20) < 0.05)
+        try RecordingAudioValidation.validate(stats: stats, fileDuration: duration, recordingDuration: 20)
+    }
+
+    @Test("小さな入力の間に大きな入力（欠落を埋める無音など）を挟んでも、変換器が音声を取りこぼさない",
+          arguments: [4_800, 7_166, 44_100])
+    func resamplerKeepsLargeInput(frames: Int) throws {
+        for rate in [24_000.0, 44_100.0, 48_000.0] {
+            let resampler = try #require(Resampler(outputSampleRate: AudioFileTools.sttSampleRate))
+            var output = 0
+            var input = 0
+            for size in Array(repeating: 441, count: 10) + [frames] + Array(repeating: 441, count: 300) {
+                let buffer = try #require(PCMChunk.monoBuffer(samples: Array(repeating: 0.1, count: size), sampleRate: rate))
+                output += Int(try resampler.convert(buffer).frameLength)
+                input += size
+            }
+            output += Int(resampler.flush()?.frameLength ?? 0)
+            #expect(abs(Double(output) - Double(input) * AudioFileTools.sttSampleRate / rate) <= 2, "\(rate) Hz")
+        }
+    }
+
+    /// 実際のレート（actualRate）で進むホスト時計に合わせて、名乗るレート（labeledRate）を付けた 10 ms のチャンクを送る。
+    /// sampleTime は機器のフレームで連続する（Core Audio の IO と同じ）。音は 440 Hz の正弦波。
+    private struct SyntheticClock {
+        let t0: UInt64
+        var hostOffset: Double
+        var sampleTime = 0.0
+        var phase = 0.0
+
+        mutating func send(to pipeline: TrackPipeline, seconds: Double, actualRate: Double, labeledRate: Double) {
+            let frames = Int(actualRate / 100)
+            for _ in 0..<Int(seconds * 100) {
+                let tone = (0..<frames).map { i in Float(0.25 * sin(phase + 2 * Double.pi * 440 * Double(i) / actualRate)) }
+                phase += 2 * Double.pi * 440 * Double(frames) / actualRate
+                pipeline.enqueue(PCMChunk(channels: [tone], sampleRate: labeledRate,
+                                          hostTime: t0 + HostClock.hostTime(fromSeconds: hostOffset), sampleTime: sampleTime))
+                hostOffset += Double(frames) / actualRate
+                sampleTime += Double(frames)
+            }
+        }
+    }
+
+    /// ライブのストリームが隙間なく続くことを確かめ、最後の時刻を返す。
+    private func liveEnd(of pipeline: TrackPipeline) -> Task<Double, Never> {
+        Task {
+            var end = 0.0
+            for await chunk in pipeline.chunks {
+                #expect(abs(chunk.startTime - end) < 0.001)
+                end = chunk.startTime + Double(chunk.samples.count) / chunk.sampleRate
+            }
+            return end
+        }
     }
 
     @Test("正常なクロック・欠落・時刻リセットを速度異常と誤認しない")

@@ -269,7 +269,8 @@ public final class RecordingSession: @unchecked Sendable {
                 aacBitrate: options.aacBitrate,
                 streamLiveAudio: options.streamLiveAudio,
                 onLiveFailure: { [weak self] message in self?.record(event: message) },
-                onFailure: { [weak self] failure in self?.reportFailure(failure) }
+                onFailure: { [weak self] failure in self?.reportFailure(failure) },
+                onEvent: { [weak self] message in self?.record(event: message) }
             )
             micPipeline = pipeline
             let mic = MicCapture(deviceUID: options.micDeviceUID)
@@ -314,7 +315,8 @@ public final class RecordingSession: @unchecked Sendable {
                 aacBitrate: options.aacBitrate,
                 streamLiveAudio: options.streamLiveAudio,
                 onLiveFailure: { [weak self] message in self?.record(event: message) },
-                onFailure: { [weak self] failure in self?.reportFailure(failure) }
+                onFailure: { [weak self] failure in self?.reportFailure(failure) },
+                onEvent: { [weak self] message in self?.record(event: message) }
             )
             systemPipeline = pipeline
             do {
