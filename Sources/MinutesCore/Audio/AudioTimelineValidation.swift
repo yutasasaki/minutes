@@ -3,13 +3,30 @@ import Foundation
 /// デバイスのサンプル時計とホスト時計を独立に比較する。
 /// フレーム欠落・時刻リセット・形式変更の区間は速度推定に使わない。
 struct AudioClockMonitor {
+    /// 入力が名乗るレートと、ホスト時計で測った実際の速さが続けて食い違った。
+    struct Mismatch: Equatable, Sendable {
+        var labeledRate: Double
+        var measuredRate: Double
+
+        /// 合わせ直す先のレート。実測に 1% 以内で近い標準のレートがあればそれ、なければ実測（整数に丸める）。
+        /// 実測がありえない値（8 kHz 未満・192 kHz 超）のときは nil（合わせ直さない）。
+        var correctedRate: Double? {
+            guard measuredRate.isFinite, measuredRate >= 8_000, measuredRate <= 192_000 else { return nil }
+            let nearest = Self.standardRates.min { abs($0 / measuredRate - 1) < abs($1 / measuredRate - 1) }
+            if let nearest, abs(nearest / measuredRate - 1) <= 0.01 { return nearest }
+            return measuredRate.rounded()
+        }
+
+        static let standardRates: [Double] = [8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000]
+    }
+
     private var previous: (host: Double, sample: Double, frames: Int, rate: Double)?
     private var windowHost = 0.0
     private var windowFrames = 0.0
     private var mismatchedWindows = 0
     private(set) var observedSampleRate: Double?
 
-    mutating func observe(_ chunk: PCMChunk) -> String? {
+    mutating func observe(_ chunk: PCMChunk) -> Mismatch? {
         guard chunk.hostTime != 0, chunk.sampleTime.isFinite else {
             reset()
             return nil
@@ -39,7 +56,8 @@ struct AudioClockMonitor {
             mismatchedWindows = 0
         }
         guard mismatchedWindows >= 2 else { return nil }
-        return String(format: "音声の速度が実時間と一致しません（設定 %.0f Hz / 実測 %.0f Hz）。録音を停止しました。音声デバイスを確認して録音を開始し直してください。", chunk.sampleRate, measured)
+        mismatchedWindows = 0
+        return Mismatch(labeledRate: chunk.sampleRate, measuredRate: measured)
     }
 
     private mutating func reset() {

@@ -27,6 +27,10 @@ public struct TrackStatsSnapshot: Sendable, Codable, Equatable {
     public var overlapCount: Int
     public var overlapSeconds: Double
     public var formatChanges: Int
+    /// 入力が名乗るレートと実際の速さが食い違い、実測のレートに合わせ直した回数（形式変更にも数える）。旧 manifest・補正なしでは nil。
+    public var rateCorrections: Int?
+    /// 合わせ直している間、入力が名乗っているレート（`sourceSampleRate` は合わせ直した実際のレート）。合わせ直していなければ nil。
+    public var reportedSampleRate: Double?
     /// 直近チャンクの RMS（dBFS）。
     public var lastRmsDb: Float
     /// 前回スナップショット以降の最大 RMS。
@@ -65,6 +69,10 @@ public final class TrackPipeline: @unchecked Sendable {
     private var lastRate: Double = 0
     private var lastChannels = 0
     private var clockMonitor = AudioClockMonitor()
+    /// 入力が名乗るレート（labeled）を、実測で確かめたレート（actual）に読み替える。名乗るレートが変わったら捨てる。
+    private var rateCorrection: (labeled: Double, actual: Double)?
+    /// 書き出しがホスト時刻より先に進んでいて、1 チャンクでは削りきれなかった秒数。続くチャンクの先頭から削る。
+    private var pendingTrimSeconds = 0.0
     private var expectedSampleTime: Double = .nan
     private var written16kFrames = 0
     private var finished = false
@@ -73,12 +81,14 @@ public final class TrackPipeline: @unchecked Sendable {
     private var streamingLive: Bool
     private let onLiveFailure: (@Sendable (String) -> Void)?
     private let onFailure: (@Sendable (CaptureFailure) -> Void)?
+    private let onEvent: (@Sendable (String) -> Void)?
     private let writerFactory: @Sendable (URL, [String: Any]) throws -> any TrackFileWriting
 
-    public init(name: String, timelineStartHostTime: UInt64, archiveURL: URL?, sttURL: URL?, aacBitrate: Int = 64_000, streamLiveAudio: Bool = true, liveBufferLimit: Int = 256, onLiveFailure: (@Sendable (String) -> Void)? = nil, onFailure: (@Sendable (CaptureFailure) -> Void)? = nil, writerFactory: @escaping @Sendable (URL, [String: Any]) throws -> any TrackFileWriting = { try TrackFileWriter(url: $0, settings: $1) }) {
+    public init(name: String, timelineStartHostTime: UInt64, archiveURL: URL?, sttURL: URL?, aacBitrate: Int = 64_000, streamLiveAudio: Bool = true, liveBufferLimit: Int = 256, onLiveFailure: (@Sendable (String) -> Void)? = nil, onFailure: (@Sendable (CaptureFailure) -> Void)? = nil, onEvent: (@Sendable (String) -> Void)? = nil, writerFactory: @escaping @Sendable (URL, [String: Any]) throws -> any TrackFileWriting = { try TrackFileWriter(url: $0, settings: $1) }) {
         self.streamingLive = streamLiveAudio
         self.onLiveFailure = onLiveFailure
         self.onFailure = onFailure
+        self.onEvent = onEvent
         self.writerFactory = writerFactory
         self.name = name
         self.timelineStartSeconds = HostClock.seconds(fromHostTime: timelineStartHostTime)
@@ -155,14 +165,22 @@ public final class TrackPipeline: @unchecked Sendable {
         if let recordingEnd, inputChunk.hostTime != 0,
            HostClock.seconds(fromHostTime: inputChunk.hostTime) - timelineStartSeconds >= recordingEnd { return }
         var chunk = inputChunk
-        let rate = chunk.sampleRate
-        guard rate.isFinite, rate > 0, chunk.frameCount > 0 else { return }
-        if let problem = clockMonitor.observe(chunk) {
+        guard chunk.sampleRate.isFinite, chunk.sampleRate > 0, chunk.frameCount > 0 else { return }
+        if let correction = rateCorrection {
+            if chunk.sampleRate == correction.labeled { chunk.sampleRate = correction.actual } else { rateCorrection = nil }
+        }
+        if let mismatch = clockMonitor.observe(chunk) {
             stats.observedSampleRate = clockMonitor.observedSampleRate
-            fail("音声クロックの検証", error: AudioCaptureError.invalidState(problem))
-            return
+            guard let actual = mismatch.correctedRate else {
+                let message = String(format: "音声の速度が実時間と一致しません（設定 %.0f Hz / 実測 %.0f Hz）。録音を停止しました。音声デバイスを確認して録音を開始し直してください。", mismatch.labeledRate, mismatch.measuredRate)
+                fail("音声クロックの検証", error: AudioCaptureError.invalidState(message))
+                return
+            }
+            correctRate(labeled: inputChunk.sampleRate, actual: actual, mismatch: mismatch)
+            chunk.sampleRate = actual
         }
         stats.observedSampleRate = clockMonitor.observedSampleRate
+        let rate = chunk.sampleRate
         stats.receivedFrames += inputChunk.frameCount
         stats.receivedSeconds += Double(inputChunk.frameCount) / rate
         let hostSeconds: Double? = chunk.hostTime != 0 ? HostClock.seconds(fromHostTime: chunk.hostTime) - timelineStartSeconds : nil
@@ -211,6 +229,12 @@ public final class TrackPipeline: @unchecked Sendable {
                 } else if !sane {
                     realignByHostTime(hostSeconds, rate: rate, chunk: &chunk)
                 }
+                if pendingTrimSeconds > 0 {
+                    let drop = min(chunk.frameCount, Int((pendingTrimSeconds * rate).rounded()))
+                    chunk = trimmed(chunk, droppingFirst: drop)
+                    pendingTrimSeconds = max(0, pendingTrimSeconds - Double(drop) / rate)
+                    if pendingTrimSeconds * rate < 1 { pendingTrimSeconds = 0 }
+                }
             } else {
                 realignByHostTime(hostSeconds, rate: rate, chunk: &chunk)
             }
@@ -235,10 +259,24 @@ public final class TrackPipeline: @unchecked Sendable {
         if let hostSeconds { stats.lastChunkTimelineEnd = hostSeconds + Double(inputChunk.frameCount) / rate }
     }
 
+    /// 入力が名乗るレートが実際の速さと違う（例: tap は 48 kHz と報告するが、クロックの機器の 44.1 kHz で届く）とき、
+    /// 録音を止めずに実際のレートで読み替えて続ける。読み替えた直後のチャンクは形式変更として扱い、
+    /// 変換器を作り直してホスト時刻で書き出し位置を合わせ直す（気づくまでの 2〜3 秒の音声の速さのずれはその分だけで止まる）。
+    private func correctRate(labeled: Double, actual: Double, mismatch: AudioClockMonitor.Mismatch) {
+        rateCorrection = actual == labeled ? nil : (labeled, actual)
+        stats.rateCorrections = (stats.rateCorrections ?? 0) + 1
+        stats.reportedSampleRate = rateCorrection?.labeled
+        let event = String(format: "%@ clock corrected: labeled %.0f Hz, measured %.0f Hz → using %.0f Hz", name, mismatch.labeledRate, mismatch.measuredRate, actual)
+        Log.audio.notice("\(event, privacy: .public)")
+        onEvent?(event)
+    }
+
     /// サンプル時刻の連続性が失われたとき、ホスト時刻で書き出し位置を合わせ直す。
+    /// 書き出しが先に進みすぎていてこのチャンクだけでは削りきれないとき（遅いレートと誤って書いた区間のあと）は、残りを続くチャンクから削る。
     private func realignByHostTime(_ hostSeconds: Double?, rate: Double, chunk: inout PCMChunk) {
         guard let hostSeconds else { return }
         let diff = hostSeconds - stats.writtenSeconds
+        pendingTrimSeconds = 0
         if diff > 0.02 {
             stats.gapCount += 1
             stats.gapSeconds += diff
@@ -246,7 +284,9 @@ public final class TrackPipeline: @unchecked Sendable {
         } else if diff < -0.02 {
             stats.overlapCount += 1
             stats.overlapSeconds += -diff
-            chunk = trimmed(chunk, droppingFirst: min(chunk.frameCount, Int(-diff * rate)))
+            let drop = min(chunk.frameCount, Int(-diff * rate))
+            chunk = trimmed(chunk, droppingFirst: drop)
+            pendingTrimSeconds = max(0, -diff - Double(drop) / rate)
         }
     }
 
